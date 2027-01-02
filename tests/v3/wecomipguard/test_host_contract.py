@@ -110,6 +110,49 @@ class TestConfigLifecycle:
         plugin.stop_service()
         assert plugin._scheduler is None
 
+    def test_init_plugin_stops_previous_scheduler_before_reset(self):
+        """重新初始化必须先停旧调度器，不能因 _reset_config 置空而被漏关。"""
+        plugin = object.__new__(WeComIPGuard)
+        plugin._reset_config()
+        plugin.update_config = MagicMock()
+        old = MagicMock()
+        old.running = True
+        plugin._scheduler = old
+
+        with patch("app.plugins.wecomipguard.BackgroundScheduler") as scheduler_cls:
+            scheduler = MagicMock()
+            scheduler.get_jobs.return_value = []
+            scheduler_cls.return_value = scheduler
+            plugin.init_plugin(_base_config(enabled=True))
+
+        old.shutdown.assert_called_once()
+
+    def test_cookie_valid_cancels_pending_login(self):
+        """登录态确认有效后应取消待执行的登录任务。"""
+        plugin = object.__new__(WeComIPGuard)
+        plugin._reset_config()
+        plugin.update_config = MagicMock()
+        plugin._scheduler = MagicMock()
+        plugin._scheduler.get_job.return_value = object()
+
+        plugin._set_cookie_valid(True)
+
+        plugin._scheduler.remove_job.assert_called_once_with("wwlogin")
+
+    def test_login_skips_when_http_probe_valid(self):
+        """HTTP 探活已判定有效时不应再走扫码登录流程。"""
+        plugin = object.__new__(WeComIPGuard)
+        plugin._reset_config()
+        plugin.update_config = MagicMock()
+        plugin._notify = False
+        plugin.post_message = MagicMock()
+        plugin.probe_cookie_http = MagicMock(return_value=True)
+
+        plugin.login()
+
+        plugin.probe_cookie_http.assert_called_once()
+        plugin.post_message.assert_not_called()
+
 
 class TestApiDeclaration:
     """get_api 声明的结构必须符合宿主契约。"""

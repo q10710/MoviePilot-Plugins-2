@@ -121,13 +121,15 @@ class WeComIPGuard(_PluginBase):
     # ------------------------------------------------------------------ 生命周期
     def init_plugin(self, config: dict = None):
         """加载配置并启动调度器。"""
+        # 必须先停掉上一轮调度器再重置状态：_reset_config() 会把 _scheduler 置空，
+        # 若在它之后再调用 stop_service()，旧调度器永远不会被关闭，每次插件
+        # 重新初始化都会泄漏一个仍在运行的调度器，保活、登录等任务被重复执行。
+        self.stop_service()
         self._reset_config()
         if config:
             self._load_config(config)
 
         self._urls = [u.strip() for u in (self._wechat_url or "").split(",") if u.strip()]
-
-        self.stop_service()
 
         if not (self._enabled or self._onlyonce):
             self.__save_config()
@@ -577,8 +579,23 @@ class WeComIPGuard(_PluginBase):
             # 登录态恢复后，失败计数与失效提醒都清零，下一轮失效时重新通知
             self._login_fail_count = 0
             self._cookie_invalid_notified = False
+            # 登录态确认有效后，取消还挂着的自动登录任务：否则它到点仍会再弹一次
+            # 二维码，超时后又被重新排进重试链，形成反复要求扫码的死循环。
+            self._cancel_pending_login()
         if changed:
             self.__save_config()
+
+    def _cancel_pending_login(self):
+        """取消待执行的自动登录任务（登录态已确认有效时调用）。"""
+        scheduler = self._scheduler
+        if not scheduler:
+            return
+        try:
+            if scheduler.get_job("wwlogin"):
+                scheduler.remove_job("wwlogin")
+                logger.info("Cookie 已确认有效，取消待执行的企业微信登录任务")
+        except Exception as err:
+            logger.warning(f"取消待执行的登录任务失败：{err}")
 
     def _handle_cookie_invalid(self):
         """cookie 失效后的调度处理：自动登录或退回手动。"""
@@ -778,6 +795,11 @@ class WeComIPGuard(_PluginBase):
     # ------------------------------------------------------------------ 登录
     def login(self):
         """扫码登录企业微信，成功后保存 cookie。"""
+        # 进入扫码前先做一次 HTTP 探活：登录态其实还有效时不必再让用户扫码
+        if self.probe_cookie_http() is True:
+            self._set_cookie_valid(True)
+            logger.info("登录态仍有效，跳过本次扫码登录")
+            return
         logger.info("开始登录企业微信")
         if self._notify:
             self.post_message(
